@@ -37,6 +37,43 @@ def consume(packet, start, count):
 
 `encode_records(source, sink)` 使用 `source.read(n)` 读取 BLR1，向同步回调 `sink(bytes)` 发送按字节打包的线路数据，返回包含 `valid_bits` 的摘要。调用方可据此写 BLF1 头。`decode_capture(source, sink=None)` 接收完整 BLF1，向可选同步回调写 BLR1。输入可短读，返回空字节表示 EOF。回调返回完整写入长度或 `None`。直接流式调用可能在后续出错前交付部分输出，文件事务语义由 CLI 提供。API 接受收紧后的 `Limits`。
 
+## 增量交接（BLF1 handoff）
+
+设备采集可在任意字节处暂停供数：暂停时 BLR1 中可能已有下一条记录的一部分。`bitstuffed_link_frames.handoff` 在不结束采集、不要求输入回读的前提下，把“截至当前已完整收到并通过校验的记录”即时打包成一份或多份独立 BLF1 v1；每份都是普通 BLF1 文件，可直接用现有 `verify` 与严格 `decode` 消费，完整文件长度（含 12 字节头和最后一个打包字节）不超过 21,000 字节，记录不跨文件。打包采用确定性贪心装填：同一输入、同一请求字节位置下，改变供数切片（逐字节、任意切块）不会改变交付边界或字节。
+
+```python
+from bitstuffed_link_frames import HandoffSender, HandoffReceiver, concat_blr
+
+sender = HandoffSender()          # 默认每文件上限 HANDOFF_FILE_CAP = 21000
+sender.feed(blob_chunk)           # BLR1 字节流，可在任意字节切开
+files = sender.deliver()          # 暂停点：返回当前全部完整记录的 BLF1 列表
+assert sender.deliver() == []     # 没有新完整记录时重复请求不产生空文件
+sender.feed(more_chunks)          # 第九条记录的剩余部分在此继续
+files = sender.finish()           # 正常结束：交付尚未送出的完整记录
+
+receiver = HandoffReceiver()      # 同一接收端可连续接收多份交接
+for chunk in handoff_file_chunks: # 调用方知道本份起止，分块提供
+    receiver.feed(chunk)
+delivery = receiver.end()         # 单独确认本份结束并通过现有严格校验
+delivery.blr                      # 本份完整标准 BLR1（帧体与顺序逐字节一致）
+delivery.records                  # 本份记录数；另有 valid_bits/sha256/file_bytes
+# 拒绝后 end() 已清空本份暂存并保留 receiver.last_error，可在同一接收端重送
+combined = concat_blr(d1.blr, d2.blr)  # 把多次成功交付按收到顺序拼成一个 BLR1
+```
+
+发送端在记录完整时即按现有 `validate_body` 校验；非法记录、`finish()` 时的残缺记录、或合法记录单独编码也超过 21,000 字节时抛出 `CodecError`（类别分别沿用 `attribute_*`/`body_length` 等、`truncated`、新类别 `handoff_record_limit`，偏移为相对 BLR1 起点的零基字节）。此前 `deliver()` 已返回的文件是独立字节，仍可正常校验消费。
+
+接收端只有在 `end()` 确认本份结束后才运行严格 `decode_capture`；即使声明的有效位已全部到达，也不会提前排除尾随字节。超长交接（实际喂入超过 21,000，`handoff_oversize`，偏移为首个越界字节 21000）、超限声明（`handoff_declaration`，偏移 4 字节）、截断（`truncated`）、非零尾补位（`padding`）、尾随字节（`trailing`）或非法帧（`crc`/`attribute_*`/…）拒绝整份，同份此前已通过校验的前置帧不会交给回放程序。外层诊断的 `offset` 是相对本份文件开头的零基字节偏移（`unit: "byte"`），线路/帧错误是相对首个有效线路位的零基位偏移（`unit: "bit"`，定位在闭合旗标首位）。拒绝后可在同一接收端重新送入该交接；此前成功交付的记录不撤回、不重复。两端只保留当前单份交接（≤21,000 字节）、当前一条 v1 记录（受 `Limits` 单帧限额约束）和本份解码出的 BLR1，不在内存或磁盘累积整场采集或已交付正文。
+
+容量回归（两名 fork 工作进程 × 各自低填充/全 `ff`/随机载荷输入，种子 67193，每份 16 条、每条负载 4096 字节；每份送完前 8 条及第 9 条长度字段前两字节后暂停交付，再恢复到正常结束；预热一轮后新会话实测三轮）由 `tools/verify_handoff.py` 执行，报告保留各正式轮次完整交接文件最大字节数与两段交付份数最大值，并以独立参考向量逐份核对有效线路位、帧体字节和顺序：
+
+```sh
+reports=$(mktemp -d)
+python3 -B tools/verify_handoff.py --report-dir "$reports"
+```
+
+`tests/test_handoff.py` 随 `python3 -B -m unittest discover -s tests` 自动执行，覆盖切片不变性、暂停恰好 8 条、拒绝—重送、两次成功交付合并后经原 `encode`/严格 `decode` 往返以及各类失败诊断。
+
 ## 原子发布和期限
 
 输出父目录须由调用方控制，源文件在读取期间须稳定。合作进程使用父目录中按目标名称编码的私有目录及非阻塞排他锁，忙时退出。受控目录保留为后续锁的稳定身份。持锁者只回收同一私有目录内符合所有权与文件类型约束的暂存。输出拒绝符号链接、非普通文件及与打开输入同身份的文件。
@@ -51,8 +88,12 @@ def consume(packet, start, count):
 python3 -B -m unittest discover -s tests
 reports=$(mktemp -d)
 python3 -B tools/verify_baseline.py --report-dir "$reports"
+handoff_reports=$(mktemp -d)
+python3 -B tools/verify_handoff.py --report-dir "$handoff_reports"
 ```
 
 基线使用两名直接派生的工作进程，跑一轮预热和三轮实测。每轮输入四种采集各两份，独立参考读回在计时外执行。报告嵌入完整测试日志，另在指定目录保留原始 stdout、stderr、退出状态、报告及 SHA-256。RSS 取六个实测工作 PID 中最大的 `wait4` 生命周期峰值，经内核单位归一到 KiB。报告保留运行平台和实际可见的限制，作者机和目标 Runner 的结果应分别保存。
+
+增量交接容量回归同样使用两名直接派生的工作进程，各跑低填充、全 `ff`、随机三种 BLR1（种子 67193），一轮预热加三轮实测；`report.json` 的 `acceptance` 给出正式轮次完整交接文件最大字节数（上限 21,000）、暂停段与恢复段各自的最大交付份数（上限 2）、暂停时回放恰好收到前八条以及独立参考字节对照是否全部成立。
 
 [线路、诊断和资源边界](SPEC-v1.md)
