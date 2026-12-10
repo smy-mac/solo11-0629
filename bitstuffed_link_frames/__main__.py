@@ -16,10 +16,15 @@ def main():
             command.add_argument('--output', required=True)
         if operation != 'encode':
             command.add_argument('--recover', action='store_true')
+    resolve = commands.add_parser('resolve')
+    resolve.add_argument('input')
+    resolve.add_argument('manifest')
+    resolve.add_argument('--output', required=True)
     args = parser.parse_args()
     try:
         result = run(args.operation, args.input, getattr(args, 'output', None),
-                     recover=getattr(args, 'recover', False))
+                     recover=getattr(args, 'recover', False),
+                     manifest=getattr(args, 'manifest', None))
     except (CodecError, OSError) as error:
         if isinstance(error, CodecError):
             diagnostic = error.diagnostic()

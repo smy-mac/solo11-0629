@@ -11,6 +11,7 @@ import sys
 from time import monotonic
 
 from .core import CodecError, Limits, check_deadline
+from .resolve import resolve_capture
 from .streams import BLOCK, decode_capture, encode_records, write_exact
 
 PREFIX = '.blf-private-'
@@ -58,16 +59,17 @@ def input_source(path, deadline):
                 fcntl.fcntl(fd, fcntl.F_SETFL, flags)
 
 
-def _inspect_target(parent, name, source):
+def _inspect_target(parent, name, sources):
     try:
         target = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return
     if not stat.S_ISREG(target.st_mode):
         raise CodecError('output_type', None, 'byte')
-    identity = os.fstat(source.fd)
-    if (identity.st_dev, identity.st_ino) == (target.st_dev, target.st_ino):
-        raise CodecError('same_file', None, 'byte')
+    for source in sources:
+        identity = os.fstat(source.fd)
+        if (identity.st_dev, identity.st_ino) == (target.st_dev, target.st_ino):
+            raise CodecError('same_file', None, 'byte')
 
 
 def _owned_regular(info):
@@ -87,7 +89,7 @@ def _barrier(deadline):
         raise CodecError('test_barrier', None, 'byte')
 
 
-def publish(source, destination, produce, deadline):
+def publish(sources, destination, produce, deadline):
     path = Path(destination)
     if os.fspath(destination) == '-' or not path.name or path.name.startswith(PREFIX):
         raise CodecError('output_path', None, 'byte')
@@ -108,7 +110,7 @@ def publish(source, destination, produce, deadline):
                 fcntl.flock(workspace, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise CodecError('output_busy', None, 'byte') from error
-            _inspect_target(parent, path.name, source)
+            _inspect_target(parent, path.name, sources)
             try:
                 leftover = os.stat('pending', dir_fd=workspace, follow_symlinks=False)
             except FileNotFoundError:
@@ -127,7 +129,7 @@ def publish(source, destination, produce, deadline):
                     check_deadline(deadline, None, 'byte')
                     os.fsync(temp.fileno())
                 _barrier(deadline)
-                _inspect_target(parent, path.name, source)
+                _inspect_target(parent, path.name, sources)
                 check_deadline(deadline, None, 'byte')
                 os.replace('pending', path.name, src_dir_fd=workspace, dst_dir_fd=parent)
                 replaced = True
@@ -146,8 +148,36 @@ def publish(source, destination, produce, deadline):
         os.close(parent)
 
 
-def run(operation, input_path, output_path=None, *, recover=False, limits=Limits()):
+def _verify_output(temp, expected, deadline):
+    digest = sha256()
+    size = 0
+    while True:
+        check_deadline(deadline, size, 'byte')
+        block = temp.read(min(BLOCK, expected['bytes'] - size + 1))
+        if not block:
+            break
+        size += len(block)
+        if size > expected['bytes']:
+            break
+        digest.update(block)
+    if size != expected['bytes'] or digest.hexdigest() != expected['sha256']:
+        raise CodecError('output_check', size, 'byte')
+
+
+def run(operation, input_path, output_path=None, *, recover=False, limits=Limits(), manifest=None):
     deadline = monotonic() + limits.seconds
+    if operation == 'resolve':
+        if manifest is None or input_path == '-' or manifest == '-':
+            raise CodecError('input_type', None, 'byte')
+        with input_source(input_path, deadline) as capture, \
+                input_source(manifest, deadline) as listing:
+            def produce(temp):
+                result = resolve_capture(capture, listing, temp.write, limits=limits, deadline=deadline)
+                temp.seek(0)
+                _verify_output(temp, result['output'], deadline)
+                return result
+
+            return publish((capture, listing), output_path, produce, deadline)
     with input_source(input_path, deadline) as source:
         if operation == 'verify':
             return decode_capture(source, recover=recover, limits=limits, deadline=deadline)
@@ -169,20 +199,7 @@ def run(operation, input_path, output_path=None, *, recover=False, limits=Limits
                 raise ValueError('unknown operation')
             result = decode_capture(source, temp.write, recover=recover, limits=limits, deadline=deadline)
             temp.seek(0)
-            expected = result['output']
-            digest = sha256()
-            size = 0
-            while True:
-                check_deadline(deadline, size, 'byte')
-                block = temp.read(min(BLOCK, expected['bytes'] - size + 1))
-                if not block:
-                    break
-                size += len(block)
-                if size > expected['bytes']:
-                    break
-                digest.update(block)
-            if size != expected['bytes'] or digest.hexdigest() != expected['sha256']:
-                raise CodecError('output_check', size, 'byte')
+            _verify_output(temp, result['output'], deadline)
             return result
 
-        return publish(source, output_path, produce, deadline)
+        return publish((source,), output_path, produce, deadline)

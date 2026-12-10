@@ -18,6 +18,20 @@ cat "$work/capture.blf" | python3 -B -m bitstuffed_link_frames decode - --recove
 
 对实际损坏采集加 `--recover`。解码及验证在 stdout 返回一行 JSON，含 `lossy`、交付帧数 `recovered_frames`、错误分类 `errors`、`first_error`、空闲串数 `idle_runs`、有效位数 `valid_bits`、扫描位数 `scanned_bits` 和 `output`。`output` 包含完整 BLR1 流的 `records`、`bytes` 和 `sha256`，`verify` 也计算这些值。编码返回有效位数、填充位数及原 BLR1 摘要。失败时 stderr 发出诊断 JSON，退出码为 1。命令解析错误退出码为 2。编码和解码都需要输出文件路径，目标可以事先不存在。
 
+## 不确定位解析（resolve）
+
+采集器能确定帧边界、却拿不准帧内个别线路位时，`resolve` 接收当时保存的 BLF1 采集和一份位置清单两份普通文件，把能唯一确定的记录按原线路顺序发布为标准 BLR1：
+
+```sh
+python3 -B -m bitstuffed_link_frames resolve capture.blf manifest.txt --output out.blr
+```
+
+清单是普通文本，每帧一行：行首为该帧结束旗标首位的零基位位置，随后是最多四个不确定位位置，单个空格分隔，各自递增，末行以换行结束。所有位置从 BLF1 第一个有效线路位起按零基计数。首枚旗标固定在第 0 位，相邻帧共用恰好八位旗标，最后一枚旗标结束须恰好到达有效位数。零位采集配空清单（空文件）合法。清单不得漏报帧边界、重复标记位置，或把旗标位及尾补位列为不确定；所列旗标必须与采集的实际位值相符，否则按边界错误处理。
+
+每个不确定位按 0/1 两可处理，文件里暂存的值没有优先权，其余有效位保持原样。只有当两个已知边界间能确定恰好一种符合 v1 的单帧内容时才交付该帧的原样帧体；候选中多出的旗标、空闲或断帧都不算单帧通过，CRC 一致但填充、长度或属性结构错误同样不能交付。每帧有八次候选验收额度，提交一个完整位值组合接受 v1 验收即计一次，能成组确定不成立的组合不计费。至多三个不确定位的帧必有确定结论；四个位的帧在额度内无法判定时报告未决，不会把先找到的合格帧当成唯一结果。未交付帧不影响后面的帧。
+
+stdout 返回一行 JSON：`frames`、`delivered_frames`、`acceptances`（各帧候选验收次数）、`undelivered`（每个未交付帧的 `flag` 结束旗标位置、`reason`（`no_solution` 无解 / `multiple_solutions` 多解 / `undecided` 额度内未决）及该帧 `acceptances`）、`valid_bits` 和 `output`（已发布 BLR1 的 `records`、`bytes`、`sha256`）。已确定记录始终按原线路顺序写入 `output`。外层截断、非零尾补位、尾随字节、清单格式或边界错误、全局限额或期限耗尽均使整次操作失败，stderr 发出诊断 JSON，退出码为 1。目标与任一输入为同一文件时拒绝；发布沿用其他命令的同目标互斥与原子替换语义。
+
 ## Python 接口
 
 ```python
