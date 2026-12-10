@@ -6,6 +6,38 @@ from time import monotonic
 from .core import CodecError, Decoder, FLAG, Limits, check_deadline, crc16, validate_body
 
 BLOCK = 8192
+FLAG_BYTE = 0x7E
+
+
+def _build_stuff_table():
+    """Byte-wise bit-stuffing table indexed by the running count of consecutive
+    one bits (0..5). Emitted bits include any inserted zeros; padding bits in
+    the last output byte are zero, matching the per-bit BitWriter contract."""
+    table = []
+    for state in range(6):
+        entries = []
+        for value in range(256):
+            ones = state
+            bits = []
+            inserted = 0
+            for shift in range(8):
+                bit = (value >> shift) & 1
+                if ones == 5:
+                    bits.append(0)
+                    inserted += 1
+                    ones = 0
+                bits.append(bit)
+                ones = ones + 1 if bit else 0
+            emitted = 8 + inserted
+            packed = 0
+            for index, bit in enumerate(bits):
+                packed |= bit << index
+            entries.append((packed, emitted, inserted, ones))
+        table.append(tuple(entries))
+    return tuple(table)
+
+
+_STUFF_TABLE = _build_stuff_table()
 
 
 class Reader:
@@ -88,7 +120,7 @@ class RecordSummary:
 class BitWriter:
     def __init__(self, sink, limits, deadline):
         self.sink, self.limits, self.deadline = sink, limits, deadline
-        self.bits = self.partial = self.width = self.bytes = 0
+        self.bits = self.partial = self.width = self.bytes = self.accum = 0
         self.block = bytearray()
 
     def flush(self):
@@ -102,23 +134,86 @@ class BitWriter:
             raise CodecError('line_budget', self.bits)
         if self.width == 0 and self.bits // 8 >= self.limits.capture_bytes - 12:
             raise CodecError('capture_budget', 12 + self.bits // 8, 'byte')
-        self.partial |= bit << self.width
+        self.accum |= bit << self.width
         self.bits += 1
         self.width += 1
         if self.width == 8:
-            self.block.append(self.partial)
+            self.block.append(self.accum & 0xFF)
+            self.accum = 0
             self.partial = self.width = 0
             if len(self.block) == BLOCK:
                 self.flush()
+        else:
+            self.partial = self.accum
 
     def flag(self):
-        for bit in FLAG:
-            self.bit(bit)
+        # 01111110 LSB-first equals 0x7e; merge directly into the accumulator
+        # so a flag costs no per-bit budget work on the steady-state path.
+        self.accum |= FLAG_BYTE << self.width
+        self.width += 8
+        self.bits += 8
+        while self.width >= 8:
+            self.block.append(self.accum & 0xFF)
+            self.accum >>= 8
+            self.width -= 8
+            if len(self.block) == BLOCK:
+                self.flush()
+        self.partial = self.accum
 
     def frame(self, body):
         start = self.bits
-        ones = stuffed = 0
         wire = body + pack('<H', crc16(body))
+        # Steady-state path: the stuffing table carries the ones-run across
+        # any byte boundary, and the accumulator keeps the unflushed tail.
+        # Budget edges (candidate offsets are per-bit) stay on the exact path.
+        safe = (10 * len(wire) + 8 < self.limits.candidate and
+                self.bits + 10 * len(wire) + 8 < self.limits.line_bits and
+                self.bits // 8 + 10 * len(wire) + 8 < self.limits.capture_bytes - 12)
+        if safe:
+            block = self.block
+            accum = self.accum
+            width = self.width
+            stuffed = 0
+            ones = 0
+            for index, byte in enumerate(wire):
+                if index % 128 == 0:
+                    check_deadline(self.deadline, self.bits)
+                packed, emitted, inserted, ones = _STUFF_TABLE[ones][byte]
+                accum |= packed << width
+                width += emitted
+                stuffed += inserted
+                while width >= 8:
+                    block.append(accum & 0xFF)
+                    accum >>= 8
+                    width -= 8
+                    if len(block) == BLOCK:
+                        self.flush()
+                        block = self.block
+            self.accum = accum
+            self.width = width
+            self.partial = accum
+            self.bits += 8 * len(wire) + stuffed
+            if ones == 5:
+                # The per-bit rule inserts the stuffing zero as soon as the
+                # fifth one lands; if that run ends the wire, emit it before
+                # the closing flag instead of waiting for a next data byte.
+                width += 1
+                stuffed += 1
+                self.bits += 1
+                if width >= 8:
+                    block.append(accum & 0xFF)
+                    accum >>= 8
+                    width -= 8
+                    if len(block) == BLOCK:
+                        self.flush()
+                        block = self.block
+                self.accum = accum
+                self.width = width
+                self.partial = accum
+            self.flag()
+            return stuffed
+        self.accum = self.partial
+        ones = stuffed = 0
         for index, byte in enumerate(wire):
             if index % 128 == 0:
                 check_deadline(self.deadline, self.bits)

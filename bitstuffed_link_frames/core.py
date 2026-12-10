@@ -122,13 +122,23 @@ def validate_body(body, limits=Limits()):
 
 
 def _crc_byte(crc, byte):
-    for _ in range(8):
-        differs = (crc ^ byte) & 1
-        crc >>= 1
-        if differs:
-            crc ^= 0x8408
-        byte >>= 1
-    return crc
+    return CRC_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+
+
+def _build_crc_table():
+    table = []
+    for index in range(256):
+        crc = index
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x8408
+            else:
+                crc >>= 1
+        table.append(crc)
+    return tuple(table)
+
+
+CRC_TABLE = _build_crc_table()
 
 
 def crc16(data):
@@ -159,6 +169,38 @@ def _flag_transitions():
 
 
 _TRANSITIONS = _flag_transitions()
+
+
+def _build_byte_table():
+    """For each DFA prefix state and input byte (LSB first), resolve eight raw
+    bits into (new_prefix, released_bits_packed, released_count, flag_count,
+    flag_bit_index). Released bits are packed LSB-first in emission order. A
+    single byte can complete at most one eight-bit flag."""
+    rows = []
+    for prefix in range(8):
+        entries = []
+        for value in range(256):
+            state = prefix
+            released = 0
+            count = 0
+            flags = 0
+            flag_at = -1
+            for shift in range(8):
+                bit = (value >> shift) & 1
+                state, out, is_flag = _TRANSITIONS[state][bit]
+                if is_flag:
+                    flags += 1
+                    flag_at = shift
+                else:
+                    for released_bit in out:
+                        released |= released_bit << count
+                        count += 1
+            entries.append((state, released, count, flags, flag_at))
+        rows.append(tuple(entries))
+    return tuple(rows)
+
+
+_BYTE_TABLE = _build_byte_table()
 
 
 @dataclass(frozen=True)
@@ -345,15 +387,27 @@ class Decoder:
             check_deadline(self.deadline, self.offset)
             count = min(bit_count, self.limits.feed_bits)
             closed = 0
-            for consumed in range(count):
+            consumed = 0
+            while consumed < count:
                 if len(self.queue) == self.limits.queue:
                     return Progress(consumed, 'queue')
                 position = self.offset
                 if position >= self.limits.line_bits:
                     raise CodecError('line_budget', position)
+                source = bit_offset + consumed
+                if (consumed + 8 <= count and source + 8 <= 8 * len(buffer) and
+                        self.mode == 'frame' and not self.leading and self.raw):
+                    byte = buffer[source >> 3] >> (source & 7)
+                    if source & 7:
+                        byte |= buffer[(source >> 3) + 1] << (8 - (source & 7))
+                    if self._fast_byte(byte & 0xFF, position):
+                        consumed += 8
+                        self.offset += 8
+                        if consumed % 1024 == 0:
+                            check_deadline(self.deadline, self.offset)
+                        continue
                 if consumed % 1024 == 0:
                     check_deadline(self.deadline, position)
-                source = bit_offset + consumed
                 bit = (buffer[source >> 3] >> (source & 7)) & 1
                 old = self.prefix
                 self.prefix, released, flag = _TRANSITIONS[old][bit]
@@ -366,6 +420,7 @@ class Decoder:
                     start = position - old
                     for index, value in enumerate(released, start):
                         self._released(value, index)
+                consumed += 1
             return Progress(count, 'input' if count == bit_count else 'work')
         except Exception:
             if self.state == 'active':
@@ -374,6 +429,70 @@ class Decoder:
             raise
         finally:
             self._gate.release()
+
+    def _fast_byte(self, byte, position):
+        """Process eight raw bits in the clean steady state. Return False to
+        fall back to the exact single-bit path for any boundary or event byte."""
+        state, released, nrel, nflags, _flag_at = _BYTE_TABLE[self.prefix][byte]
+        if nflags:
+            return False
+        if nrel == 0:
+            self.prefix = state
+            return True
+        # Budget edges must be raised at the exact per-bit position. A byte can
+        # add up to eight raw line bits, at most nrel candidate raw bits (which
+        # include stuffing zeros) and at most a byte of expansion. Any byte whose
+        # start is within one byte of headroom for a limit, or any session that
+        # has already entered discard scanning, is handed to the exact per-bit
+        # path so error offsets, scanned_bits and idle runs stay bit-identical.
+        limits = self.limits
+        if self.scan or self.offset + 8 > limits.line_bits or self.ones == 6:
+            return False
+        if self.raw + nrel >= limits.candidate:
+            return False
+        if limits.expanded_total - self.expanded <= 8:
+            return False
+        if limits.expanded_frame - len(self.body) <= 8:
+            return False
+        # Single pass over the released bits. raw advances for every released
+        # bit (stuffing zeros included, matching _candidate's raw-first rule),
+        # while the shift register/CRC skips a zero that follows five ones. A
+        # sixth bare one is an abort that only the generic path may place.
+        ones = self.ones
+        body = self.body
+        partial = self.partial
+        width = self.width
+        crc = self.crc
+        expanded = self.expanded
+        run = self.run
+        kept = ones
+        probe = released
+        for _ in range(nrel):
+            bit = probe & 1
+            probe >>= 1
+            run = min(run + 1, 15) if bit else 0
+            if kept == 5:
+                if bit:
+                    return False
+                kept = 0
+                continue
+            kept = kept + 1 if bit else 0
+            partial |= bit << width
+            width += 1
+            if width == 8:
+                body.append(partial)
+                expanded += 1
+                crc = _crc_byte(crc, partial)
+                partial = width = 0
+        self.prefix = state
+        self.ones = kept
+        self.run = run
+        self.partial = partial
+        self.width = width
+        self.crc = crc
+        self.raw += nrel
+        self.expanded = expanded
+        return True
 
     def drain(self):
         self._enter()
